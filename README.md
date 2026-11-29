@@ -1,34 +1,20 @@
-# Eskimi Altare — migration starter
+# Eskimi — Altare Node.js port
 
-This repository is a **migration starter**, not a working port of the Eskimi backend yet.
+This repository adapts the Eskimi Cloudflare Worker to a Node.js service for Altare.
 
-## Included
-- `src/cloudflare-worker.original.js`: a copy of the current Cloudflare Worker source, preserved unchanged for porting.
-- `public/dashboard.html`: current dashboard UI.
-- `public/subscription.html`: current subscription UI.
-- `server.js`: a minimal Node.js HTTP server with `/health`, `/dashboard`, and `/subscription` routes.
-- `package.json`: Node.js start script.
+## Runtime
+- Node.js 22 or newer
+- `npm install`
+- `npm start`
+- Listens on `0.0.0.0:$PORT` (Altare provides `PORT`)
 
-## Important compatibility note
-The original Worker imports `cloudflare:sockets` and uses Cloudflare-specific runtime features/bindings (including D1 and Worker request handling). Those APIs are not automatically available in a normal Node.js container. Therefore the original Worker has **not** been wired into `server.js`; core API/subscription routes are intentionally disabled rather than returning misleading or broken responses.
+## What was adapted
+- Cloudflare `cloudflare:sockets` TCP connector -> Node `net` streams.
+- Cloudflare D1 `IOT_DB` binding -> local SQLite `data/eskimi.sqlite` (`better-sqlite3`).
+- Cloudflare `WebSocketPair` upgrade -> `ws` server bridge.
+- GitHub dashboard/subscription/Tailwind asset fetch -> local files under `public/`.
 
-## Run locally
-Requires Node.js 20 or newer:
+## Important
+This is a compatibility port, not a claim of production validation. Test login, settings persistence, subscription generation and VLESS/Trojan WebSocket connectivity before moving real users. The original source is preserved at `src/cloudflare-worker.original.js`.
 
-```bash
-npm start
-```
-
-Then test:
-- `/health`
-- `/dashboard`
-- `/subscription`
-
-## Next migration work
-1. Replace `cloudflare:sockets` with a Node-compatible socket implementation while preserving TLS/WebSocket behavior.
-2. Port D1 access to a supported SQL database and migrate schema/data.
-3. Port Worker environment bindings, WebSocket handling, and scheduled/background tasks.
-4. Adapt all dashboard and subscription API routes.
-5. Test subscription output and QR generation before switching production traffic.
-
-Do not point real users to this starter until the migration and tests are complete.
+Set a persistent disk/volume for `data/eskimi.sqlite`; otherwise database data may be lost if the host replaces the container. Do not publish `.env` or API keys.
