@@ -32,7 +32,10 @@ globalThis.WebSocketPair = class WebSocketPair {
     const ws = pairContext.getStore();
     if (!ws) throw new Error('WebSocketPair used outside an upgrade request');
     if (!ws.accept) ws.accept = () => {};
-    this[0] = { close() {} };
+    // Node ws represents the accepted server-side socket. The Worker
+    // adapter uses the returned endpoint for the HTTP upgrade response
+    // and the peer endpoint for relay I/O, so both map to the same ws.
+    this[0] = ws;
     this[1] = ws;
   }
 };
