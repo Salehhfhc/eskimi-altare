@@ -1,58 +1,94 @@
-import http from "node:http";
-import { readFile } from "node:fs/promises";
-import path from "node:path";
+import http from 'node:http';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import Database from 'better-sqlite3';
+import { WebSocketServer } from 'ws';
+import worker from './src/worker.js';
 
-const PORT = Number(process.env.PORT || 3000);
-const ROOT = process.cwd();
+const root = path.dirname(fileURLToPath(import.meta.url));
+const pairContext = new AsyncLocalStorage();
+const dbPath = process.env.DB_PATH || path.join(root, 'data', 'eskimi.sqlite');
+await import('node:fs/promises').then(fs => fs.mkdir(path.dirname(dbPath), { recursive: true }));
+const rawDb = new Database(dbPath);
+rawDb.pragma('journal_mode = WAL');
+rawDb.exec('CREATE TABLE IF NOT EXISTS kv_store (key TEXT PRIMARY KEY, value TEXT)');
+const IOT_DB = {
+  prepare(sql) {
+    let params = [];
+    return {
+      bind(...values) { params = values; return this; },
+      async all() { return { results: rawDb.prepare(sql).all(...params) }; },
+      async run() { return rawDb.prepare(sql).run(...params); }
+    };
+  }
+};
+
+// The Worker code expects Cloudflare's WebSocketPair API. On Altare, the
+// already-upgraded `ws` connection is injected as pair[1].
+globalThis.WebSocketPair = class WebSocketPair {
+  constructor() {
+    const ws = pairContext.getStore();
+    if (!ws) throw new Error('WebSocketPair used outside an upgrade request');
+    if (!ws.accept) ws.accept = () => {};
+    this[0] = { close() {} };
+    this[1] = ws;
+  }
+};
+
+const env = { ...process.env, IOT_DB, RELAY_IP: process.env.RELAY_IP || '' };
+const context = { waitUntil(promise) { Promise.resolve(promise).catch(err => console.error('background task:', err)); } };
+
+async function toWebRequest(req) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const headers = new Headers(req.headers);
+  const init = { method: req.method, headers };
+  if (chunks.length && !['GET', 'HEAD'].includes(req.method)) {
+    init.body = Buffer.concat(chunks);
+    init.duplex = 'half';
+  }
+  const request = new Request(`http://${req.headers.host || 'localhost'}${req.url}`, init);
+  request.cf = { city: 'Unknown', country: 'Unknown', colo: 'Unknown' };
+  return request;
+}
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
-
-  // Basic health endpoint for validating the Altare app container.
-  if (url.pathname === "/health") {
-    res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-    res.end(JSON.stringify({
-      app: "eskimi-altare",
-      status: "starter",
-      workerPorted: false,
-      note: "Cloudflare Worker APIs have not yet been ported to Node.js."
-    }));
-    return;
-  }
-
-  // Keep the existing UI files available for inspection during migration.
-  if (url.pathname === "/" || url.pathname === "/dashboard") {
-    try {
-      const html = await readFile(path.join(ROOT, "public/dashboard.html"));
-      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-      res.end(html);
-    } catch {
-      res.writeHead(500);
-      res.end("Dashboard file missing");
+  try {
+    const request = await toWebRequest(req);
+    const response = await worker.fetch(request, env, context);
+    if (response?.webSocket) {
+      res.writeHead(500); res.end('WebSocket upgrade bridge error'); return;
     }
-    return;
+    res.writeHead(response.status, Object.fromEntries(response.headers.entries()));
+    if (response.body) {
+      const body = Buffer.from(await response.arrayBuffer());
+      res.end(body);
+    } else res.end();
+  } catch (error) {
+    console.error(error);
+    if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('Internal server error');
   }
-
-  if (url.pathname === "/subscription") {
-    try {
-      const html = await readFile(path.join(ROOT, "public/subscription.html"));
-      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-      res.end(html);
-    } catch {
-      res.writeHead(500);
-      res.end("Subscription file missing");
-    }
-    return;
-  }
-
-  // Do not pretend that the Cloudflare-specific Worker is already compatible.
-  res.writeHead(501, { "content-type": "application/json; charset=utf-8" });
-  res.end(JSON.stringify({
-    error: "not_migrated",
-    message: "Eskimi core routes still depend on Cloudflare Workers APIs and are not enabled in this starter."
-  }));
 });
 
-server.listen(PORT, "0.0.0.0", () => {
-  console.log(`Eskimi Altare starter listening on ${PORT}`);
+const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
+server.on('upgrade', async (req, socket, head) => {
+  wss.handleUpgrade(req, socket, head, async ws => {
+    try {
+      const request = new Request(`http://${req.headers.host || 'localhost'}${req.url}`, { headers: req.headers });
+      request.cf = { city: 'Unknown', country: 'Unknown', colo: 'Unknown' };
+      await pairContext.run(ws, async () => {
+        const response = await worker.fetch(request, env, context);
+        if (response?.webSocket !== ws) ws.close(1011, 'Worker did not accept the WebSocket');
+      });
+    } catch (error) {
+      console.error('WebSocket worker error:', error);
+      ws.close(1011, 'Internal error');
+    }
+  });
 });
+
+const port = Number(process.env.PORT || process.env.SERVER_PORT || 3000);
+server.listen(port, '0.0.0.0', () => console.log(`Eskimi listening on 0.0.0.0:${port}`));
